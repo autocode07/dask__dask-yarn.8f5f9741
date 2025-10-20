@@ -343,259 +343,6 @@ class YarnCluster(object):
     >>> cluster.scale(10)
     """
 
-    def __init__(
-        self,
-        environment=None,
-        n_workers=None,
-        worker_vcores=None,
-        worker_memory=None,
-        worker_restarts=None,
-        worker_env=None,
-        scheduler_vcores=None,
-        scheduler_memory=None,
-        deploy_mode=None,
-        name=None,
-        queue=None,
-        tags=None,
-        user=None,
-        host=None,
-        port=None,
-        dashboard_address=None,
-        skein_client=None,
-        asynchronous=False,
-        loop=None,
-    ):
-        spec = _make_specification(
-            environment=environment,
-            n_workers=n_workers,
-            worker_vcores=worker_vcores,
-            worker_memory=worker_memory,
-            worker_restarts=worker_restarts,
-            worker_env=worker_env,
-            scheduler_vcores=scheduler_vcores,
-            scheduler_memory=scheduler_memory,
-            deploy_mode=deploy_mode,
-            name=name,
-            queue=queue,
-            tags=tags,
-            user=user,
-        )
-        self._init_common(
-            spec=spec,
-            host=host,
-            port=port,
-            dashboard_address=dashboard_address,
-            asynchronous=asynchronous,
-            loop=loop,
-            skein_client=skein_client,
-        )
-
-    @classmethod
-    def from_specification(cls, spec, skein_client=None, asynchronous=False, loop=None):
-        """Start a dask cluster from a skein specification.
-
-        Parameters
-        ----------
-        spec : skein.ApplicationSpec, dict, or filename
-            The application specification to use. Must define at least one
-            service: ``'dask.worker'``. If no ``'dask.scheduler'`` service is
-            defined, a scheduler will be started locally.
-        skein_client : skein.Client, optional
-            The ``skein.Client`` to use. If not provided, one will be started.
-        asynchronous : bool, optional
-            If true, starts the cluster in asynchronous mode, where it can be
-            used in other async code.
-        loop : IOLoop, optional
-            The IOLoop instance to use. Defaults to the current loop in
-            asynchronous mode, otherwise a background loop is started.
-        """
-        self = super(YarnCluster, cls).__new__(cls)
-        if isinstance(spec, dict):
-            spec = skein.ApplicationSpec.from_dict(spec)
-        elif isinstance(spec, str):
-            spec = skein.ApplicationSpec.from_file(spec)
-        elif not isinstance(spec, skein.ApplicationSpec):
-            raise TypeError(
-                "spec must be an ApplicationSpec, dict, or path, "
-                "got %r" % type(spec).__name__
-            )
-        if "dask.worker" not in spec.services:
-            raise ValueError(
-                "Provided Skein specification must include a 'dask.worker' service"
-            )
-
-        self._init_common(
-            spec=spec, asynchronous=asynchronous, loop=loop, skein_client=skein_client
-        )
-        return self
-
-    @classmethod
-    def from_current(cls, asynchronous=False, loop=None):
-        """Connect to an existing ``YarnCluster`` from inside the cluster.
-
-        Parameters
-        ----------
-        asynchronous : bool, optional
-            If true, starts the cluster in asynchronous mode, where it can be
-            used in other async code.
-        loop : IOLoop, optional
-            The IOLoop instance to use. Defaults to the current loop in
-            asynchronous mode, otherwise a background loop is started.
-
-        Returns
-        -------
-        YarnCluster
-        """
-        self = super(YarnCluster, cls).__new__(cls)
-        app_id = os.environ.get("DASK_APPLICATION_ID", None)
-        app_address = os.environ.get("DASK_APPMASTER_ADDRESS", None)
-        security_dir = os.environ.get("DASK_SECURITY_CREDENTIALS", None)
-        if app_id is not None and app_address is not None:
-            security = (
-                None
-                if security_dir is None
-                else skein.Security.from_directory(security_dir)
-            )
-            app = skein.ApplicationClient(app_address, app_id, security=security)
-        else:
-            app = skein.ApplicationClient.from_current()
-
-        self._init_common(application_client=app, asynchronous=asynchronous, loop=loop)
-        return self
-
-    @classmethod
-    def from_application_id(
-        cls, app_id, skein_client=None, asynchronous=False, loop=None
-    ):
-        """Connect to an existing ``YarnCluster`` with a given application id.
-
-        Parameters
-        ----------
-        app_id : str
-            The existing cluster's application id.
-        skein_client : skein.Client
-            The ``skein.Client`` to use. If not provided, one will be started.
-        asynchronous : bool, optional
-            If true, starts the cluster in asynchronous mode, where it can be
-            used in other async code.
-        loop : IOLoop, optional
-            The IOLoop instance to use. Defaults to the current loop in
-            asynchronous mode, otherwise a background loop is started.
-
-        Returns
-        -------
-        YarnCluster
-        """
-        self = super(YarnCluster, cls).__new__(cls)
-        skein_client = _get_skein_client(skein_client)
-        app = skein_client.connect(app_id)
-
-        self._init_common(
-            application_client=app,
-            asynchronous=asynchronous,
-            loop=loop,
-            skein_client=skein_client,
-        )
-        return self
-
-    def _init_common(
-        self,
-        spec=None,
-        application_client=None,
-        host=None,
-        port=None,
-        dashboard_address=None,
-        asynchronous=False,
-        loop=None,
-        skein_client=None,
-    ):
-        self.spec = spec
-        self.application_client = application_client
-        self._scheduler_kwargs = _make_scheduler_kwargs(
-            host=host, port=port, dashboard_address=dashboard_address,
-        )
-        self._scheduler = None
-        self.scheduler_info = {}
-        self._requested = set()
-        self.scheduler_comm = None
-        self._watch_worker_status_task = None
-        self._start_task = None
-        self._stop_task = None
-        self._finalizer = None
-        self._adaptive = None
-        self._adaptive_options = {}
-        self._skein_client = skein_client
-        self._asynchronous = asynchronous
-        self._loop_runner = LoopRunner(loop=loop, asynchronous=asynchronous)
-        self._loop_runner.start()
-
-        if not self.asynchronous:
-            self._sync(self._start_internal())
-
-    def _start_cluster(self):
-        """Start the cluster and initialize state"""
-
-        skein_client = _get_skein_client(self._skein_client)
-
-        if "dask.scheduler" not in self.spec.services:
-            # deploy_mode == 'local'
-            scheduler_address = self._scheduler.address
-            for k in ["dashboard", "bokeh"]:
-                if k in self._scheduler.services:
-                    dashboard_port = self._scheduler.services[k].port
-                    dashboard_host = urlparse(scheduler_address).hostname
-                    dashboard_address = "http://%s:%d" % (
-                        dashboard_host,
-                        dashboard_port,
-                    )
-                    break
-            else:
-                dashboard_address = None
-
-            with submit_and_handle_failures(skein_client, self.spec) as app:
-                app.kv["dask.scheduler"] = scheduler_address.encode()
-                if dashboard_address is not None:
-                    app.kv["dask.dashboard"] = dashboard_address.encode()
-        else:
-            # deploy_mode == 'remote'
-            with submit_and_handle_failures(skein_client, self.spec) as app:
-                scheduler_address = app.kv.wait("dask.scheduler").decode()
-                dashboard_address = app.kv.get("dask.dashboard")
-                if dashboard_address is not None:
-                    dashboard_address = dashboard_address.decode()
-
-        # Ensure application gets cleaned up
-        self._finalizer = weakref.finalize(self, app.shutdown)
-
-        self.scheduler_address = scheduler_address
-        self._dashboard_address = dashboard_address
-        self.application_client = app
-
-    def _connect_existing(self):
-        spec = self.application_client.get_specification()
-        if "dask.worker" not in spec.services:
-            raise ValueError("%r is not a valid dask cluster" % self.app_id)
-
-        scheduler_address = self.application_client.kv.wait("dask.scheduler").decode()
-        dashboard_address = self.application_client.kv.get("dask.dashboard")
-        if dashboard_address is not None:
-            dashboard_address = dashboard_address.decode()
-
-        self.spec = spec
-        self.scheduler_address = scheduler_address
-        self._dashboard_address = dashboard_address
-
-    async def _start_internal(self):
-        if self._start_task is None:
-            self._start_task = asyncio.ensure_future(self._start_async())
-        try:
-            await self._start_task
-        except BaseException:
-            # On exception, cleanup
-            await self._stop_internal()
-            raise
-        return self
-
     async def _start_async(self):
         if self.spec is not None:
             # Start a new cluster
@@ -624,74 +371,51 @@ class YarnCluster(object):
             if comm is not None:
                 await comm.close()
 
-    async def _stop_internal(self, status="SUCCEEDED", diagnostics=None):
-        if self._stop_task is None:
-            self._stop_task = asyncio.ensure_future(
-                self._stop_async(status=status, diagnostics=diagnostics)
-            )
-        await self._stop_task
-
-    async def _stop_async(self, status="SUCCEEDED", diagnostics=None):
-        if self._start_task is not None:
-            if not self._start_task.done():
-                # We're still starting, cancel task
-                await cancel_task(self._start_task)
-            self._start_task = None
-
-        if self._adaptive is not None:
-            self._adaptive.stop()
-
-        if self._watch_worker_status_task is not None:
-            await cancel_task(self._watch_worker_status_task)
-            self._watch_worker_status_task = None
-
-        if self.scheduler_comm is not None:
-            self.scheduler_comm.close_rpc()
-            self.scheduler_comm = None
-
-        await self.loop.run_in_executor(
-            None, lambda: self._stop_sync(status=status, diagnostics=diagnostics)
-        )
-
-        if self._scheduler is not None:
-            await self._scheduler.close()
-            self._scheduler = None
-
-    def _stop_sync(self, status="SUCCEEDED", diagnostics=None):
-        if self._finalizer is not None and self._finalizer.peek() is not None:
-            self.application_client.shutdown(status=status, diagnostics=diagnostics)
-            self._finalizer.detach()  # don't run the finalizer later
-        self._finalizer = None
-
-    def __await__(self):
-        return self.__aenter__().__await__()
-
-    async def __aenter__(self):
-        return await self._start_internal()
-
-    async def __aexit__(self, typ, value, traceback):
-        await self._stop_internal()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        self.close()
-
     def __repr__(self):
         return "YarnCluster<%s>" % self.app_id
 
-    @property
-    def loop(self):
-        return self._loop_runner.loop
+    @cached_property
+    def dashboard_link(self):
+        """Link to the dask dashboard. None if dashboard isn't running"""
+        if self._dashboard_address is None:
+            return None
+        dashboard = urlparse(self._dashboard_address)
+        return format_dashboard_link(dashboard.hostname, dashboard.port)
 
-    @property
-    def app_id(self):
-        return self.application_client.id
+    def _connect_existing(self):
+        spec = self.application_client.get_specification()
+        if "dask.worker" not in spec.services:
+            raise ValueError("%r is not a valid dask cluster" % self.app_id)
 
-    @property
-    def asynchronous(self):
-        return self._asynchronous
+        scheduler_address = self.application_client.kv.wait("dask.scheduler").decode()
+        dashboard_address = self.application_client.kv.get("dask.dashboard")
+        if dashboard_address is not None:
+            dashboard_address = dashboard_address.decode()
+
+        self.spec = spec
+        self.scheduler_address = scheduler_address
+        self._dashboard_address = dashboard_address
+
+    def _ipython_display_(self, **kwargs):
+        widget = self._widget()
+        if widget is not None:
+            return widget._ipython_display_(**kwargs)
+        else:
+            from IPython.display import display
+
+            data = {"text/plain": repr(self), "text/html": self._repr_html_()}
+            display(data, raw=True)
+
+    async def _start_internal(self):
+        if self._start_task is None:
+            self._start_task = asyncio.ensure_future(self._start_async())
+        try:
+            await self._start_task
+        except BaseException:
+            # On exception, cleanup
+            await self._stop_internal()
+            raise
+        return self
 
     def _sync(self, task):
         if self.asynchronous:
@@ -702,238 +426,6 @@ class YarnCluster(object):
         except BaseException:
             future.cancel()
             raise
-
-    @cached_property
-    def dashboard_link(self):
-        """Link to the dask dashboard. None if dashboard isn't running"""
-        if self._dashboard_address is None:
-            return None
-        dashboard = urlparse(self._dashboard_address)
-        return format_dashboard_link(dashboard.hostname, dashboard.port)
-
-    def shutdown(self, status="SUCCEEDED", diagnostics=None):
-        """Shutdown the application.
-
-        Parameters
-        ----------
-        status : {'SUCCEEDED', 'FAILED', 'KILLED'}, optional
-            The yarn application exit status.
-        diagnostics : str, optional
-            The application exit message, usually used for diagnosing failures.
-            Can be seen in the YARN Web UI for completed applications under
-            "diagnostics". If not provided, a default will be used.
-        """
-        if self.asynchronous:
-            return self._stop_internal(status=status, diagnostics=diagnostics)
-        if self.loop.asyncio_loop.is_running() and not sys.is_finalizing():
-            self._sync(self._stop_internal(status=status, diagnostics=diagnostics))
-        else:
-            # Always run this!
-            self._stop_sync(status=status, diagnostics=diagnostics)
-        self._loop_runner.stop()
-
-    def close(self, **kwargs):
-        """Close this cluster. An alias for ``shutdown``.
-
-        See Also
-        --------
-        shutdown
-        """
-        return self.shutdown(**kwargs)
-
-    def __del__(self):
-        if not hasattr(self, "_loop_runner"):
-            return
-        if self.asynchronous:
-            # No del for async mode
-            return
-        self.close()
-
-    @property
-    def _observed(self):
-        return {w["name"] for w in self.scheduler_info["workers"].values()}
-
-    async def _workers(self):
-        return await self.loop.run_in_executor(
-            None,
-            lambda: self.application_client.get_containers(services=["dask.worker"]),
-        )
-
-    def workers(self):
-        """A list of all currently running worker containers."""
-        return self._sync(self._workers())
-
-    async def _logs(self, scheduler=True, workers=True):
-        logs = Logs()
-
-        if scheduler:
-            slogs = await self.scheduler_comm.logs()
-            logs["Scheduler"] = Log("\n".join(line for level, line in slogs))
-
-        if workers:
-            d = await self.scheduler_comm.worker_logs(workers=workers)
-            for k, v in d.items():
-                logs[k] = Log("\n".join(line for level, line in v))
-
-        return logs
-
-    def logs(self, scheduler=True, workers=True):
-        """ Return logs for the scheduler and/or workers
-
-        Parameters
-        ----------
-        scheduler : boolean, optional
-            Whether or not to collect logs for the scheduler
-        workers : boolean or iterable, optional
-            A list of worker addresses to select. Defaults to all workers if
-            ``True`` or no workers if ``False``
-
-        Returns
-        -------
-        logs : dict
-            A dictionary of name -> logs.
-        """
-        return self._sync(self._logs(scheduler=scheduler, workers=workers))
-
-    async def _scale_up(self, n):
-        if n > len(self._requested):
-            containers = await self.loop.run_in_executor(
-                None, lambda: self.application_client.scale("dask.worker", n),
-            )
-            self._requested.update(c.id for c in containers)
-
-    async def _scale_down(self, workers):
-        self._requested.difference_update(workers)
-        await self.scheduler_comm.retire_workers(names=list(workers))
-
-        def _kill_containers():
-            for c in workers:
-                try:
-                    self.application_client.kill_container(c)
-                except ValueError:
-                    pass
-
-        await self.loop.run_in_executor(
-            None, _kill_containers,
-        )
-
-    async def _scale(self, n):
-        if self._adaptive is not None:
-            self._adaptive.stop()
-        if n >= len(self._requested):
-            return await self._scale_up(n)
-        else:
-            n_to_delete = len(self._requested) - n
-            pending = list(self._requested - self._observed)
-            running = list(self._observed.difference(pending))
-            to_close = pending[:n_to_delete]
-            to_close.extend(running[: n_to_delete - len(to_close)])
-            await self._scale_down(to_close)
-            self._requested.difference_update(to_close)
-
-    def scale(self, n):
-        """Scale cluster to n workers.
-
-        Parameters
-        ----------
-        n : int
-            Target number of workers
-
-        Examples
-        --------
-        >>> cluster.scale(10)  # scale cluster to ten workers
-        """
-        return self._sync(self._scale(n))
-
-    def adapt(
-        self,
-        minimum=0,
-        maximum=math.inf,
-        interval="1s",
-        wait_count=3,
-        target_duration="5s",
-        **kwargs
-    ):
-        """Turn on adaptivity
-
-        This scales Dask clusters automatically based on scheduler activity.
-
-        Parameters
-        ----------
-        minimum : int, optional
-            Minimum number of workers. Defaults to ``0``.
-        maximum : int, optional
-            Maximum number of workers. Defaults to ``inf``.
-        interval : timedelta or str, optional
-            Time between worker add/remove recommendations.
-        wait_count : int, optional
-            Number of consecutive times that a worker should be suggested for
-            removal before we remove it.
-        target_duration : timedelta or str, optional
-            Amount of time we want a computation to take. This affects how
-            aggressively we scale up.
-        **kwargs :
-            Additional parameters to pass to
-            ``distributed.Scheduler.workers_to_close``.
-
-        Examples
-        --------
-        >>> cluster.adapt(minimum=0, maximum=10)
-        """
-        if self._adaptive is not None:
-            self._adaptive.stop()
-        self._adaptive_options.update(
-            minimum=minimum,
-            maximum=maximum,
-            interval=interval,
-            wait_count=wait_count,
-            target_duration=target_duration,
-            **kwargs,
-        )
-        self._adaptive = Adaptive(self, **self._adaptive_options)
-
-    async def _watch_worker_status(self, comm):
-        # We don't want to hold on to a ref to self, otherwise this will
-        # leave a dangling reference and prevent garbage collection.
-        ref_self = weakref.ref(self)
-        self = None
-        try:
-            while True:
-                try:
-                    msgs = await comm.read()
-                except OSError:
-                    break
-                try:
-                    self = ref_self()
-                    if self is None:
-                        break
-                    for op, msg in msgs:
-                        if op == "add":
-                            workers = msg.pop("workers")
-                            self.scheduler_info["workers"].update(workers)
-                            self.scheduler_info.update(msg)
-                            self._requested.update(w["name"] for w in workers.values())
-                        elif op == "remove":
-                            del self.scheduler_info["workers"][msg]
-                            self._requested.discard(msg)
-                    if hasattr(self, "_status_widget"):
-                        self._status_widget.value = self._widget_status()
-                finally:
-                    self = None
-        finally:
-            await comm.close()
-
-    def _widget_status(self):
-        try:
-            workers = self.scheduler_info["workers"]
-        except KeyError:
-            return None
-        else:
-            n_workers = len(workers)
-            cores = sum(w["nthreads"] for w in workers.values())
-            memory = sum(w["memory_limit"] for w in workers.values())
-
-            return _widget_status_template % (n_workers, cores, format_bytes(memory))
 
     def _widget(self):
         """ Create IPython widget for display within a notebook """
@@ -997,15 +489,348 @@ class YarnCluster(object):
 
         return box
 
-    def _ipython_display_(self, **kwargs):
-        widget = self._widget()
-        if widget is not None:
-            return widget._ipython_display_(**kwargs)
-        else:
-            from IPython.display import display
+    @property
+    def app_id(self):
+        return self.application_client.id
 
-            data = {"text/plain": repr(self), "text/html": self._repr_html_()}
-            display(data, raw=True)
+    @classmethod
+    def from_current(cls, asynchronous=False, loop=None):
+        """Connect to an existing ``YarnCluster`` from inside the cluster.
+
+        Parameters
+        ----------
+        asynchronous : bool, optional
+            If true, starts the cluster in asynchronous mode, where it can be
+            used in other async code.
+        loop : IOLoop, optional
+            The IOLoop instance to use. Defaults to the current loop in
+            asynchronous mode, otherwise a background loop is started.
+
+        Returns
+        -------
+        YarnCluster
+        """
+        self = super(YarnCluster, cls).__new__(cls)
+        app_id = os.environ.get("DASK_APPLICATION_ID", None)
+        app_address = os.environ.get("DASK_APPMASTER_ADDRESS", None)
+        security_dir = os.environ.get("DASK_SECURITY_CREDENTIALS", None)
+        if app_id is not None and app_address is not None:
+            security = (
+                None
+                if security_dir is None
+                else skein.Security.from_directory(security_dir)
+            )
+            app = skein.ApplicationClient(app_address, app_id, security=security)
+        else:
+            app = skein.ApplicationClient.from_current()
+
+        self._init_common(application_client=app, asynchronous=asynchronous, loop=loop)
+        return self
+
+    def workers(self):
+        """A list of all currently running worker containers."""
+        return self._sync(self._workers())
+
+    def _init_common(
+        self,
+        spec=None,
+        application_client=None,
+        host=None,
+        port=None,
+        dashboard_address=None,
+        asynchronous=False,
+        loop=None,
+        skein_client=None,
+    ):
+        self.spec = spec
+        self.application_client = application_client
+        self._scheduler_kwargs = _make_scheduler_kwargs(
+            host=host, port=port, dashboard_address=dashboard_address,
+        )
+        self._scheduler = None
+        self.scheduler_info = {}
+        self._requested = set()
+        self.scheduler_comm = None
+        self._watch_worker_status_task = None
+        self._start_task = None
+        self._stop_task = None
+        self._finalizer = None
+        self._adaptive = None
+        self._adaptive_options = {}
+        self._skein_client = skein_client
+        self._asynchronous = asynchronous
+        self._loop_runner = LoopRunner(loop=loop, asynchronous=asynchronous)
+        self._loop_runner.start()
+
+        if not self.asynchronous:
+            self._sync(self._start_internal())
+
+    def adapt(
+        self,
+        minimum=0,
+        maximum=math.inf,
+        interval="1s",
+        wait_count=3,
+        target_duration="5s",
+        **kwargs
+    ):
+        """Turn on adaptivity
+
+        This scales Dask clusters automatically based on scheduler activity.
+
+        Parameters
+        ----------
+        minimum : int, optional
+            Minimum number of workers. Defaults to ``0``.
+        maximum : int, optional
+            Maximum number of workers. Defaults to ``inf``.
+        interval : timedelta or str, optional
+            Time between worker add/remove recommendations.
+        wait_count : int, optional
+            Number of consecutive times that a worker should be suggested for
+            removal before we remove it.
+        target_duration : timedelta or str, optional
+            Amount of time we want a computation to take. This affects how
+            aggressively we scale up.
+        **kwargs :
+            Additional parameters to pass to
+            ``distributed.Scheduler.workers_to_close``.
+
+        Examples
+        --------
+        >>> cluster.adapt(minimum=0, maximum=10)
+        """
+        if self._adaptive is not None:
+            self._adaptive.stop()
+        self._adaptive_options.update(
+            minimum=minimum,
+            maximum=maximum,
+            interval=interval,
+            wait_count=wait_count,
+            target_duration=target_duration,
+            **kwargs,
+        )
+        self._adaptive = Adaptive(self, **self._adaptive_options)
+
+    def scale(self, n):
+        """Scale cluster to n workers.
+
+        Parameters
+        ----------
+        n : int
+            Target number of workers
+
+        Examples
+        --------
+        >>> cluster.scale(10)  # scale cluster to ten workers
+        """
+        return self._sync(self._scale(n))
+
+    @classmethod
+    def from_specification(cls, spec, skein_client=None, asynchronous=False, loop=None):
+        """Start a dask cluster from a skein specification.
+
+        Parameters
+        ----------
+        spec : skein.ApplicationSpec, dict, or filename
+            The application specification to use. Must define at least one
+            service: ``'dask.worker'``. If no ``'dask.scheduler'`` service is
+            defined, a scheduler will be started locally.
+        skein_client : skein.Client, optional
+            The ``skein.Client`` to use. If not provided, one will be started.
+        asynchronous : bool, optional
+            If true, starts the cluster in asynchronous mode, where it can be
+            used in other async code.
+        loop : IOLoop, optional
+            The IOLoop instance to use. Defaults to the current loop in
+            asynchronous mode, otherwise a background loop is started.
+        """
+        self = super(YarnCluster, cls).__new__(cls)
+        if isinstance(spec, dict):
+            spec = skein.ApplicationSpec.from_dict(spec)
+        elif isinstance(spec, str):
+            spec = skein.ApplicationSpec.from_file(spec)
+        elif not isinstance(spec, skein.ApplicationSpec):
+            raise TypeError(
+                "spec must be an ApplicationSpec, dict, or path, "
+                "got %r" % type(spec).__name__
+            )
+        if "dask.worker" not in spec.services:
+            raise ValueError(
+                "Provided Skein specification must include a 'dask.worker' service"
+            )
+
+        self._init_common(
+            spec=spec, asynchronous=asynchronous, loop=loop, skein_client=skein_client
+        )
+        return self
+
+    async def _scale_up(self, n):
+        if n > len(self._requested):
+            containers = await self.loop.run_in_executor(
+                None, lambda: self.application_client.scale("dask.worker", n),
+            )
+            self._requested.update(c.id for c in containers)
+
+    async def _scale_down(self, workers):
+        self._requested.difference_update(workers)
+        await self.scheduler_comm.retire_workers(names=list(workers))
+
+        def _kill_containers():
+            for c in workers:
+                try:
+                    self.application_client.kill_container(c)
+                except ValueError:
+                    pass
+
+        await self.loop.run_in_executor(
+            None, _kill_containers,
+        )
+
+    def __del__(self):
+        if not hasattr(self, "_loop_runner"):
+            return
+        if self.asynchronous:
+            # No del for async mode
+            return
+        self.close()
+
+    def __enter__(self):
+        return self
+
+    async def _scale(self, n):
+        if self._adaptive is not None:
+            self._adaptive.stop()
+        if n >= len(self._requested):
+            return await self._scale_up(n)
+        else:
+            n_to_delete = len(self._requested) - n
+            pending = list(self._requested - self._observed)
+            running = list(self._observed.difference(pending))
+            to_close = pending[:n_to_delete]
+            to_close.extend(running[: n_to_delete - len(to_close)])
+            await self._scale_down(to_close)
+            self._requested.difference_update(to_close)
+
+    def __exit__(self, *args):
+        self.close()
+
+    async def _workers(self):
+        return await self.loop.run_in_executor(
+            None,
+            lambda: self.application_client.get_containers(services=["dask.worker"]),
+        )
+
+    @classmethod
+    def from_application_id(
+        cls, app_id, skein_client=None, asynchronous=False, loop=None
+    ):
+        """Connect to an existing ``YarnCluster`` with a given application id.
+
+        Parameters
+        ----------
+        app_id : str
+            The existing cluster's application id.
+        skein_client : skein.Client
+            The ``skein.Client`` to use. If not provided, one will be started.
+        asynchronous : bool, optional
+            If true, starts the cluster in asynchronous mode, where it can be
+            used in other async code.
+        loop : IOLoop, optional
+            The IOLoop instance to use. Defaults to the current loop in
+            asynchronous mode, otherwise a background loop is started.
+
+        Returns
+        -------
+        YarnCluster
+        """
+        self = super(YarnCluster, cls).__new__(cls)
+        skein_client = _get_skein_client(skein_client)
+        app = skein_client.connect(app_id)
+
+        self._init_common(
+            application_client=app,
+            asynchronous=asynchronous,
+            loop=loop,
+            skein_client=skein_client,
+        )
+        return self
+
+    @property
+    def asynchronous(self):
+        return self._asynchronous
+
+    def logs(self, scheduler=True, workers=True):
+        """ Return logs for the scheduler and/or workers
+
+        Parameters
+        ----------
+        scheduler : boolean, optional
+            Whether or not to collect logs for the scheduler
+        workers : boolean or iterable, optional
+            A list of worker addresses to select. Defaults to all workers if
+            ``True`` or no workers if ``False``
+
+        Returns
+        -------
+        logs : dict
+            A dictionary of name -> logs.
+        """
+        return self._sync(self._logs(scheduler=scheduler, workers=workers))
+
+    @property
+    def _observed(self):
+        return {w["name"] for w in self.scheduler_info["workers"].values()}
+
+    async def __aexit__(self, typ, value, traceback):
+        await self._stop_internal()
+
+    def __init__(
+        self,
+        environment=None,
+        n_workers=None,
+        worker_vcores=None,
+        worker_memory=None,
+        worker_restarts=None,
+        worker_env=None,
+        scheduler_vcores=None,
+        scheduler_memory=None,
+        deploy_mode=None,
+        name=None,
+        queue=None,
+        tags=None,
+        user=None,
+        host=None,
+        port=None,
+        dashboard_address=None,
+        skein_client=None,
+        asynchronous=False,
+        loop=None,
+    ):
+        spec = _make_specification(
+            environment=environment,
+            n_workers=n_workers,
+            worker_vcores=worker_vcores,
+            worker_memory=worker_memory,
+            worker_restarts=worker_restarts,
+            worker_env=worker_env,
+            scheduler_vcores=scheduler_vcores,
+            scheduler_memory=scheduler_memory,
+            deploy_mode=deploy_mode,
+            name=name,
+            queue=queue,
+            tags=tags,
+            user=user,
+        )
+        self._init_common(
+            spec=spec,
+            host=host,
+            port=port,
+            dashboard_address=dashboard_address,
+            asynchronous=asynchronous,
+            loop=loop,
+            skein_client=skein_client,
+        )
 
     def _repr_html_(self):
         if self.dashboard_link is not None:
@@ -1024,6 +849,181 @@ class YarnCluster(object):
             "  </ul>\n"
             "</div>\n"
         ).format(app_id=self.app_id, dashboard=dashboard)
+
+    async def _logs(self, scheduler=True, workers=True):
+        logs = Logs()
+
+        if scheduler:
+            slogs = await self.scheduler_comm.logs()
+            logs["Scheduler"] = Log("\n".join(line for level, line in slogs))
+
+        if workers:
+            d = await self.scheduler_comm.worker_logs(workers=workers)
+            for k, v in d.items():
+                logs[k] = Log("\n".join(line for level, line in v))
+
+        return logs
+
+    def shutdown(self, status="SUCCEEDED", diagnostics=None):
+        """Shutdown the application.
+
+        Parameters
+        ----------
+        status : {'SUCCEEDED', 'FAILED', 'KILLED'}, optional
+            The yarn application exit status.
+        diagnostics : str, optional
+            The application exit message, usually used for diagnosing failures.
+            Can be seen in the YARN Web UI for completed applications under
+            "diagnostics". If not provided, a default will be used.
+        """
+        if self.asynchronous:
+            return self._stop_internal(status=status, diagnostics=diagnostics)
+        if self.loop.asyncio_loop.is_running() and not sys.is_finalizing():
+            self._sync(self._stop_internal(status=status, diagnostics=diagnostics))
+        else:
+            # Always run this!
+            self._stop_sync(status=status, diagnostics=diagnostics)
+        self._loop_runner.stop()
+
+    @property
+    def loop(self):
+        return self._loop_runner.loop
+
+    async def _stop_internal(self, status="SUCCEEDED", diagnostics=None):
+        if self._stop_task is None:
+            self._stop_task = asyncio.ensure_future(
+                self._stop_async(status=status, diagnostics=diagnostics)
+            )
+        await self._stop_task
+
+    def _start_cluster(self):
+        """Start the cluster and initialize state"""
+
+        skein_client = _get_skein_client(self._skein_client)
+
+        if "dask.scheduler" not in self.spec.services:
+            # deploy_mode == 'local'
+            scheduler_address = self._scheduler.address
+            for k in ["dashboard", "bokeh"]:
+                if k in self._scheduler.services:
+                    dashboard_port = self._scheduler.services[k].port
+                    dashboard_host = urlparse(scheduler_address).hostname
+                    dashboard_address = "http://%s:%d" % (
+                        dashboard_host,
+                        dashboard_port,
+                    )
+                    break
+            else:
+                dashboard_address = None
+
+            with submit_and_handle_failures(skein_client, self.spec) as app:
+                app.kv["dask.scheduler"] = scheduler_address.encode()
+                if dashboard_address is not None:
+                    app.kv["dask.dashboard"] = dashboard_address.encode()
+        else:
+            # deploy_mode == 'remote'
+            with submit_and_handle_failures(skein_client, self.spec) as app:
+                scheduler_address = app.kv.wait("dask.scheduler").decode()
+                dashboard_address = app.kv.get("dask.dashboard")
+                if dashboard_address is not None:
+                    dashboard_address = dashboard_address.decode()
+
+        # Ensure application gets cleaned up
+        self._finalizer = weakref.finalize(self, app.shutdown)
+
+        self.scheduler_address = scheduler_address
+        self._dashboard_address = dashboard_address
+        self.application_client = app
+
+    async def _watch_worker_status(self, comm):
+        # We don't want to hold on to a ref to self, otherwise this will
+        # leave a dangling reference and prevent garbage collection.
+        ref_self = weakref.ref(self)
+        self = None
+        try:
+            while True:
+                try:
+                    msgs = await comm.read()
+                except OSError:
+                    break
+                try:
+                    self = ref_self()
+                    if self is None:
+                        break
+                    for op, msg in msgs:
+                        if op == "add":
+                            workers = msg.pop("workers")
+                            self.scheduler_info["workers"].update(workers)
+                            self.scheduler_info.update(msg)
+                            self._requested.update(w["name"] for w in workers.values())
+                        elif op == "remove":
+                            del self.scheduler_info["workers"][msg]
+                            self._requested.discard(msg)
+                    if hasattr(self, "_status_widget"):
+                        self._status_widget.value = self._widget_status()
+                finally:
+                    self = None
+        finally:
+            await comm.close()
+
+    def __await__(self):
+        return self.__aenter__().__await__()
+
+    async def _stop_async(self, status="SUCCEEDED", diagnostics=None):
+        if self._start_task is not None:
+            if not self._start_task.done():
+                # We're still starting, cancel task
+                await cancel_task(self._start_task)
+            self._start_task = None
+
+        if self._adaptive is not None:
+            self._adaptive.stop()
+
+        if self._watch_worker_status_task is not None:
+            await cancel_task(self._watch_worker_status_task)
+            self._watch_worker_status_task = None
+
+        if self.scheduler_comm is not None:
+            self.scheduler_comm.close_rpc()
+            self.scheduler_comm = None
+
+        await self.loop.run_in_executor(
+            None, lambda: self._stop_sync(status=status, diagnostics=diagnostics)
+        )
+
+        if self._scheduler is not None:
+            await self._scheduler.close()
+            self._scheduler = None
+
+    async def __aenter__(self):
+        return await self._start_internal()
+
+    def _stop_sync(self, status="SUCCEEDED", diagnostics=None):
+        if self._finalizer is not None and self._finalizer.peek() is not None:
+            self.application_client.shutdown(status=status, diagnostics=diagnostics)
+            self._finalizer.detach()  # don't run the finalizer later
+        self._finalizer = None
+
+    def _widget_status(self):
+        try:
+            workers = self.scheduler_info["workers"]
+        except KeyError:
+            return None
+        else:
+            n_workers = len(workers)
+            cores = sum(w["nthreads"] for w in workers.values())
+            memory = sum(w["memory_limit"] for w in workers.values())
+
+            return _widget_status_template % (n_workers, cores, format_bytes(memory))
+
+    def close(self, **kwargs):
+        """Close this cluster. An alias for ``shutdown``.
+
+        See Also
+        --------
+        shutdown
+        """
+        return self.shutdown(**kwargs)
 
 
 class Adaptive(AdaptiveCore):
