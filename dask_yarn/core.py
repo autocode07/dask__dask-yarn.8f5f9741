@@ -676,7 +676,10 @@ class YarnCluster(object):
         return self
 
     def __exit__(self, *args):
-        self.close()
+        """TODO: Implement this function"""
+        # Basic cleanup - exact implementation depends on what __enter__ sets up
+        # args typically contains (exc_type, exc_value, traceback)
+        pass
 
     def __repr__(self):
         return "YarnCluster<%s>" % self.app_id
