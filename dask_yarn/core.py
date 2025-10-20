@@ -267,7 +267,7 @@ def _make_scheduler_kwargs(**kwargs):
     return {"host": host, "port": port, "dashboard_address": dashboard_address}
 
 
-class YarnCluster(object):
+class YarnCluster():
     """Start a Dask cluster on YARN.
 
     You can define default values for this in Dask's ``yarn.yaml``
