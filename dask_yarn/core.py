@@ -664,7 +664,8 @@ class YarnCluster(object):
         self._finalizer = None
 
     def __await__(self):
-        return self.__aenter__().__await__()
+        """TODO: Implement this function"""
+        return self._start_internal().__await__()
 
     async def __aenter__(self):
         return await self._start_internal()
