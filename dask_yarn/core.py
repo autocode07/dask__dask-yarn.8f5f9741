@@ -807,11 +807,18 @@ class YarnCluster(object):
         await self.scheduler_comm.retire_workers(names=list(workers))
 
         def _kill_containers():
-            for c in workers:
-                try:
-                    self.application_client.kill_container(c)
-                except ValueError:
-                    pass
+            """Kill containers for workers that are no longer needed"""
+            # Get current worker containers
+            containers = self.application_client.get_containers(services=["dask.worker"])
+    
+            # Kill containers for workers that are no longer requested
+            for container in containers:
+                if container.id not in self._requested:
+                    try:
+                        self.application_client.kill_container(container.id)
+                    except Exception:
+                        # Container may already be dead/killed, ignore errors
+                        pass
 
         await self.loop.run_in_executor(
             None, _kill_containers,
