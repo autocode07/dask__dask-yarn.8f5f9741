@@ -571,20 +571,6 @@ class YarnCluster(object):
         self._dashboard_address = dashboard_address
         self.application_client = app
 
-    def _connect_existing(self):
-        spec = self.application_client.get_specification()
-        if "dask.worker" not in spec.services:
-            raise ValueError("%r is not a valid dask cluster" % self.app_id)
-
-        scheduler_address = self.application_client.kv.wait("dask.scheduler").decode()
-        dashboard_address = self.application_client.kv.get("dask.dashboard")
-        if dashboard_address is not None:
-            dashboard_address = dashboard_address.decode()
-
-        self.spec = spec
-        self.scheduler_address = scheduler_address
-        self._dashboard_address = dashboard_address
-
     async def _start_internal(self):
         if self._start_task is None:
             self._start_task = asyncio.ensure_future(self._start_async())
@@ -672,9 +658,6 @@ class YarnCluster(object):
     async def __aexit__(self, typ, value, traceback):
         await self._stop_internal()
 
-    def __enter__(self):
-        return self
-
     def __exit__(self, *args):
         self.close()
 
@@ -702,14 +685,6 @@ class YarnCluster(object):
         except BaseException:
             future.cancel()
             raise
-
-    @cached_property
-    def dashboard_link(self):
-        """Link to the dask dashboard. None if dashboard isn't running"""
-        if self._dashboard_address is None:
-            return None
-        dashboard = urlparse(self._dashboard_address)
-        return format_dashboard_link(dashboard.hostname, dashboard.port)
 
     def shutdown(self, status="SUCCEEDED", diagnostics=None):
         """Shutdown the application.
@@ -830,67 +805,6 @@ class YarnCluster(object):
             to_close.extend(running[: n_to_delete - len(to_close)])
             await self._scale_down(to_close)
             self._requested.difference_update(to_close)
-
-    def scale(self, n):
-        """Scale cluster to n workers.
-
-        Parameters
-        ----------
-        n : int
-            Target number of workers
-
-        Examples
-        --------
-        >>> cluster.scale(10)  # scale cluster to ten workers
-        """
-        return self._sync(self._scale(n))
-
-    def adapt(
-        self,
-        minimum=0,
-        maximum=math.inf,
-        interval="1s",
-        wait_count=3,
-        target_duration="5s",
-        **kwargs
-    ):
-        """Turn on adaptivity
-
-        This scales Dask clusters automatically based on scheduler activity.
-
-        Parameters
-        ----------
-        minimum : int, optional
-            Minimum number of workers. Defaults to ``0``.
-        maximum : int, optional
-            Maximum number of workers. Defaults to ``inf``.
-        interval : timedelta or str, optional
-            Time between worker add/remove recommendations.
-        wait_count : int, optional
-            Number of consecutive times that a worker should be suggested for
-            removal before we remove it.
-        target_duration : timedelta or str, optional
-            Amount of time we want a computation to take. This affects how
-            aggressively we scale up.
-        **kwargs :
-            Additional parameters to pass to
-            ``distributed.Scheduler.workers_to_close``.
-
-        Examples
-        --------
-        >>> cluster.adapt(minimum=0, maximum=10)
-        """
-        if self._adaptive is not None:
-            self._adaptive.stop()
-        self._adaptive_options.update(
-            minimum=minimum,
-            maximum=maximum,
-            interval=interval,
-            wait_count=wait_count,
-            target_duration=target_duration,
-            **kwargs,
-        )
-        self._adaptive = Adaptive(self, **self._adaptive_options)
 
     async def _watch_worker_status(self, comm):
         # We don't want to hold on to a ref to self, otherwise this will
